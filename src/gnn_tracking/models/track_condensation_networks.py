@@ -135,6 +135,7 @@ class ModularGraphTCN(nn.Module, HyperparametersMixin):
         alpha_latent: float = 0.0,
         n_embedding_coords: int = 0,
         heterogeneous_node_encoder: bool = False,
+        use_acat_node_encoder: bool = False,
     ):
         """Track condensation network based on preconstructed graphs. This module
         combines the following:
@@ -196,16 +197,25 @@ class ModularGraphTCN(nn.Module, HyperparametersMixin):
         # The fact that we use both MLP and ResFCNN is more historically
         if not heterogeneous_node_encoder:
             #: Node encoder network for track condenser
-            self.hc_node_encoder = ResFCNN(
-                in_dim=node_enc_indim,
-                out_dim=h_dim,
-                hidden_dim=hidden_dim,
-                # depth = 1 for backwards compat, note that this is
-                # equivalent to L=2
-                depth=1,
-                bias=False,
-                alpha=0,
-            )
+            if use_acat_node_encoder:
+                self.hc_node_encoder = MLP(
+                    node_enc_indim,
+                    h_dim,
+                    hidden_dim=hidden_dim,
+                    L=2,
+                    bias=False,
+                )
+            else:
+                self.hc_node_encoder = ResFCNN(
+                    in_dim=node_enc_indim,
+                    out_dim=h_dim,
+                    hidden_dim=hidden_dim,
+                    # depth = 1 for backwards compat, note that this is
+                    # equivalent to L=2
+                    depth=1,
+                    bias=False,
+                    alpha=0,
+                )
         else:
             self.hc_node_encoder = HeterogeneousResFCNN(
                 in_dim=node_enc_indim,
@@ -276,7 +286,10 @@ class ModularGraphTCN(nn.Module, HyperparametersMixin):
             _edge_attrs.append(data.edge_weights)
         x = torch.cat(_xs, dim=1)
         edge_attrs = torch.cat(_edge_attrs, dim=1)
-        h_hc = self.relu(self.hc_node_encoder(x, layer=data.layer))
+        if self.hparams.use_acat_node_encoder:
+            h_hc = self.relu(self.hc_node_encoder(x, layer=data.layer))
+        else:
+            h_hc = self.relu(self.hc_node_encoder(x))
         edge_attr_hc = self.relu(self.hc_edge_encoder(edge_attrs))
 
         # Run the track condenser

@@ -14,7 +14,7 @@ from torch.jit import script as jit
 from torch_cluster import knn_graph
 from torch_geometric.data import Data
 
-from gnn_tracking.models.mlp import MLP, HeterogeneousResFCNN, ResFCNN
+from gnn_tracking.models.mlp import MLP, HeterogeneousResFCNN, ResFCNN, ResMLP
 from gnn_tracking.models.resin import ResIN
 from gnn_tracking.utils.asserts import assert_feat_dim
 from gnn_tracking.utils.lightning import get_model, obj_from_or_to_hparams
@@ -23,6 +23,37 @@ from gnn_tracking.utils.torch_utils import freeze_if
 
 
 class GraphConstructionFCNN(ResFCNN, HyperparametersMixin):
+    def __init__(
+        self,
+        *,
+        in_dim: int,
+        hidden_dim: int,
+        out_dim: int,
+        depth: int,
+        alpha: float = 0.6,
+    ):
+        """Fully connected neural network for graph construction.
+        Contains additional normalization parameter for the latent space.
+        """
+        super().__init__(
+            in_dim=in_dim,
+            hidden_dim=hidden_dim,
+            out_dim=out_dim,
+            depth=depth,
+            alpha=alpha,
+            bias=False,
+        )
+        self._latent_normalization = torch.nn.Parameter(
+            torch.tensor([1.0]), requires_grad=True
+        )
+        self.save_hyperparameters()
+
+    def forward(self, data: Data) -> dict[str, T]:
+        out = super().forward(data.x) * self._latent_normalization
+        return {"H": out}
+
+
+class GraphConstructionFCNN_ResMLP(ResMLP, HyperparametersMixin):
     def __init__(
         self,
         *,

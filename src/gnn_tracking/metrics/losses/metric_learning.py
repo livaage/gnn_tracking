@@ -25,11 +25,11 @@ def _hinge_loss_components(
 ) -> tuple[T, T]:
     eps = 1e-9
 
-    dists_att = norm(x[att_edges[0]] - x[att_edges[1]], dim=-1)
+    dists_att = torch.clamp(norm(x[att_edges[0]] - x[att_edges[1]], dim=-1), min=eps)
     norm_att = att_edges.shape[1] + eps
     v_att = torch.sum(torch.pow(dists_att, p_attr)) / norm_att
 
-    dists_rep = norm(x[rep_edges[0]] - x[rep_edges[1]], dim=-1)
+    dists_rep = torch.clamp(norm(x[rep_edges[0]] - x[rep_edges[1]], dim=-1), min=eps)
     # There is no "good" way to normalize this: The naive way would be
     # to normalize to the number of repulsive edges, but this number
     # gets smaller and smaller as the training progresses, making the objective
@@ -194,7 +194,7 @@ def _old_hinge_loss_components(
         particle_id[edge_index[0]] > 0
     )
     true_high_pt_edge = true_edge & (pt[edge_index[0]] > pt_thld)
-    dists = norm(x[edge_index[0]] - x[edge_index[1]], dim=-1)
+    dists = torch.clamp(norm(x[edge_index[0]] - x[edge_index[1]], dim=-1), min=1e-9)
     normalization = true_high_pt_edge.sum() + 1e-8
     return torch.sum(
         torch.pow(dists[true_high_pt_edge], p_attr)

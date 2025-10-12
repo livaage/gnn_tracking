@@ -24,15 +24,42 @@ def load_detector(detector_path: Path) -> tuple[pd.DataFrame, dict]:
     WARNING: This might create a race condition with creating the preprocessed file.
     """
     detector_orig = pd.read_csv(detector_path)
-    detector_preproc = detector_path.parent / (detector_path.stem + ".pickle")
-    try:
-        cf_logger.info("Loading detector...")
-        with detector_preproc.open("rb") as f:
-            detector = pickle.load(f)
-        cf_logger.info("Detector loaded.")
-    except FileNotFoundError:
-        cf_logger.info("Failed to load preprocessed detector. Building...")
-        detector = preprocess_detector(detector_orig)
+
+    # Handle CMS detector files where module_id is called raw_id
+    has_raw_id = "raw_id" in detector_orig.columns
+    if has_raw_id:
+        detector_orig = detector_orig.drop(columns=["module_id"])
+        # For CMS, raw_id is the unique module identifier - rename it to module_id
+        detector_orig = detector_orig.rename(columns={"raw_id": "module_id"})
+
+    # Note: For CMS we skip the array preprocessing since module_id values are too large
+    # Instead, we merge detector properties directly into hits
+    # Use different cache file to avoid loading old array-based pickle
+    cache_suffix = "_noarrays" if has_raw_id else ""
+    detector_preproc = detector_path.parent / (
+        detector_path.stem + cache_suffix + ".pickle"
+    )
+
+    # For CMS, always rebuild (don't try to load cache) to avoid loading broken arrays
+    load_cache = not has_raw_id
+
+    if load_cache:
+        try:
+            cf_logger.info("Loading detector...")
+            with detector_preproc.open("rb") as f:
+                detector = pickle.load(f)
+            cf_logger.info("Detector loaded.")
+        except FileNotFoundError:
+            load_cache = False
+
+    if not load_cache:
+        cf_logger.info("Building detector...")
+        # Skip preprocessing for CMS (has_raw_id), use direct merges instead
+        if has_raw_id:
+            cf_logger.info("CMS detector detected - skipping array preprocessing")
+            detector = {}  # Empty dict, won't be used
+        else:
+            detector = preprocess_detector(detector_orig)
         try:
             with detector_preproc.open("xb") as f:
                 pickle.dump(detector, f)
@@ -161,13 +188,18 @@ def cartesian_to_spherical(x, y, z):
 
     r3 = np.sqrt(x**2 + y**2 + z**2)
     phi = np.arctan2(y, x)
-    theta = np.arccos(z / r3)
+    # Clip z/r3 to [-1, 1] to avoid numerical issues with arccos
+    theta = np.arccos(np.clip(z / r3, -1, 1))
     return r3, theta, phi
 
 
 def theta_to_eta(theta):
     """Adapted/copied from ExaTrkX's preprocessing. See docstring above."""
 
+    # Avoid log(0) by clamping theta away from 0 and pi
+    # theta = 0 means pointing along +z axis, theta = pi means -z axis
+    epsilon = 1e-7
+    theta = np.clip(theta, epsilon, np.pi - epsilon)
     return -np.log(np.tan(0.5 * theta))
 
 
@@ -214,7 +246,6 @@ def get_all_rotated(hits: DF, detector: dict, l_u: S, l_v: S, l_w: S):
 
 def extract_dir_new(hits: DF, cells: DF, detector: dict) -> DF:
     """Adapted/copied from ExaTrkX's preprocessing. See docstring above."""
-
     l_u, l_v, l_w = get_all_local_angles(hits, cells, detector)
     g_matrix_all = get_all_rotated(hits, detector, l_u, l_v, l_w)
     hit_ids, cell_counts, cell_vals = (
@@ -222,9 +253,7 @@ def extract_dir_new(hits: DF, cells: DF, detector: dict) -> DF:
         hits["cell_count"].to_numpy(),
         hits["cell_val"].to_numpy(),
     )
-
     l_u, l_v = l_u.to_numpy(), l_v.to_numpy()
-
     _, g_theta, g_phi = np.vstack(cartesian_to_spherical(*list(g_matrix_all.T)))
     _, l_theta, l_phi = cartesian_to_spherical(l_u, l_v, l_w)
     l_eta = theta_to_eta(l_theta)
@@ -259,6 +288,152 @@ def augment_hit_features(hits: DF, cells: DF, detector_proc: dict):
         cells.groupby(["hit_id"]).value.sum().to_numpy().astype(np.float32)
     )
     angles = extract_dir_new(hits, cells, detector_proc)
+    # Drop duplicate columns before merging to avoid suffixes
+    hits = pd.merge(
+        hits.drop(columns=["cell_count", "cell_val"]), angles, on="hit_id", how="left"
+    )
+    assert "cell_count" in hits.columns, hits.columns
+    return hits
+
+
+def get_all_local_angles_cms(
+    hits: DF, _detector_df: DF | None = None
+) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """Fast version for CMS data using cluster sizes directly.
+
+    Instead of computing nb_u and nb_v from cells, we use cluster_size_col and cluster_size_row.
+    For CMS, we use the detector DataFrame directly instead of arrays since module_id
+    is a large hash that can't be used for array indexing.
+
+    Args:
+        hits: DataFrame with detector properties already merged
+        _detector_df: Not used, kept for API compatibility
+    """
+    # Check if detector properties are present
+    required_cols = ["pitch_u", "pitch_v", "module_t"]
+    missing_cols = [c for c in required_cols if c not in hits.columns]
+    if missing_cols:
+        msg = f"Missing detector columns in hits: {missing_cols}. Need to merge detector first!"
+        raise ValueError(msg)
+
+    # For CMS, nb_u and nb_v are directly the cluster sizes
+    nb_u = hits["cluster_size_col"]
+    nb_v = hits["cluster_size_row"]
+    if np.isnan(nb_u).any() or np.isnan(nb_v).any():
+        msg = "NaN values in nb_u or nb_v"
+        raise ValueError(msg)
+    # Use pitch_u, pitch_v, and module_t from the hits (already merged from detector)
+    l_u = nb_u * hits["pitch_u"]
+    l_v = nb_v * hits["pitch_v"]
+    l_w = 2 * hits["module_t"]
+    return l_u, l_v, l_w
+
+
+def get_all_rotated_cms(hits: DF, l_u: S, l_v: S, l_w: S):
+    """CMS version that uses rotation matrix columns from hits DataFrame."""
+    # Check if rotation matrix columns are present
+    rot_cols = [
+        "rot_xu",
+        "rot_xv",
+        "rot_xw",
+        "rot_yu",
+        "rot_yv",
+        "rot_yw",
+        "rot_zu",
+        "rot_zv",
+        "rot_zw",
+    ]
+    missing_rot_cols = [c for c in rot_cols if c not in hits.columns]
+    if missing_rot_cols:
+        msg = f"Missing rotation columns in hits: {missing_rot_cols}. Need to merge detector first!"
+        raise ValueError(msg)
+
+    # Rotation matrix is already in hits as rot_xu, rot_xv, ... rot_zw
+    # Build rotation matrices for each hit - VECTORIZED!
+    n_hits = len(hits)
+    rotations_hits = np.zeros((n_hits, 3, 3))
+    rotations_hits[:, 0, 0] = hits["rot_xu"].to_numpy()
+    rotations_hits[:, 0, 1] = hits["rot_xv"].to_numpy()
+    rotations_hits[:, 0, 2] = hits["rot_xw"].to_numpy()
+    rotations_hits[:, 1, 0] = hits["rot_yu"].to_numpy()
+    rotations_hits[:, 1, 1] = hits["rot_yv"].to_numpy()
+    rotations_hits[:, 1, 2] = hits["rot_yw"].to_numpy()
+    rotations_hits[:, 2, 0] = hits["rot_zu"].to_numpy()
+    rotations_hits[:, 2, 1] = hits["rot_zv"].to_numpy()
+    rotations_hits[:, 2, 2] = hits["rot_zw"].to_numpy()
+
+    u = l_u.to_numpy().reshape(-1, 1)
+    v = l_v.to_numpy().reshape(-1, 1)
+    w = l_w.to_numpy().reshape(-1, 1)
+
+    dirs = np.concatenate((u, v, w), axis=1)
+    dirs = np.expand_dims(dirs, axis=2)
+    return np.matmul(rotations_hits, dirs).squeeze(2)
+
+
+def extract_dir_new_cms(hits: DF, detector_df: DF) -> DF:
+    """Fast version for CMS data that doesn't need cells DataFrame."""
+    l_u, l_v, l_w = get_all_local_angles_cms(hits, detector_df)
+    g_matrix_all = get_all_rotated_cms(hits, l_u, l_v, l_w)
+    hit_ids, cell_counts, cell_vals = (
+        hits["hit_id"].to_numpy(),
+        hits["cell_count"].to_numpy(),
+        hits["cell_val"].to_numpy(),
+    )
+
+    l_u, l_v = l_u.to_numpy(), l_v.to_numpy()
+
+    _, g_theta, g_phi = np.vstack(cartesian_to_spherical(*list(g_matrix_all.T)))
+    _, l_theta, l_phi = cartesian_to_spherical(l_u, l_v, l_w)
+    l_eta = theta_to_eta(l_theta)
+    g_eta = theta_to_eta(g_theta)
+
+    angles = np.vstack(
+        [hit_ids, cell_counts, cell_vals, l_eta, l_phi, l_u, l_v, l_w, g_eta, g_phi]
+    ).T
+    if np.isnan(angles).any():
+        msg = "NaN values in angles"
+        raise ValueError(msg)
+    return pd.DataFrame(
+        angles,
+        columns=[
+            "hit_id",
+            "cell_count",
+            "cell_val",
+            "leta",
+            "lphi",
+            "lx",
+            "ly",
+            "lz",
+            "geta",
+            "gphi",
+        ],
+    )
+
+
+def augment_hit_features_cms(hits: DF, detector_df: DF):
+    """Fast version for CMS data that already has cluster size information.
+
+    For CMS data, we compute:
+    - cell_count from cluster_size_col * cluster_size_row
+    - cell_val from charge_frac (already in hits)
+    - angles directly from cluster sizes and detector properties (no arrays needed!)
+
+    Args:
+        hits: DataFrame with detector properties already merged (pitch_u, pitch_v, module_t, rot_*)
+        detector_df: Not used, kept for API compatibility
+    """
+    # For CMS, cell_count is simply the cluster size
+    hits["cell_count"] = (hits["cluster_size_col"] * hits["cluster_size_row"]).astype(
+        np.float32
+    )
+
+    # cell_val is the charge_frac (already in hits)
+    hits["cell_val"] = hits["charge_frac"].astype(np.float32)
+
+    # Compute angles directly using cluster sizes and detector properties from hits
+    angles = extract_dir_new_cms(hits, detector_df)
+
     # Drop duplicate columns before merging to avoid suffixes
     hits = pd.merge(
         hits.drop(columns=["cell_count", "cell_val"]), angles, on="hit_id", how="left"

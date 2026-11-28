@@ -153,6 +153,8 @@ class BasePointCloudBuilder(ABC):
         add_true_edges: bool = False,
         return_data: bool = False,
         data_type: str = Literal["TrackML", "CMS_MC", "MD", "CMS_Run3"],
+        pt_threshold_for_truth_edges: float = 0.0,
+        connect_all_track_hits: bool = True,
     ):
         """Build point clouds, that is, read the input data files and convert them
         to pytorch geometric data objects (without any edges yet).
@@ -175,6 +177,8 @@ class BasePointCloudBuilder(ABC):
             feature_names: Names of features to add
             feature_scale: Scale of features
             add_true_edges: Add true edges to the point cloud
+            pt_threshold_for_truth_edges: Minimum pt value for particles to include in truth edges (default: 0.0)
+            connect_all_track_hits: If True, connect all hits within each track. If False, connect only subsequent hits ordered by r,z.
         """
         self.outdir = Path(outdir)
         self.outdir.mkdir(parents=True, exist_ok=True)
@@ -209,6 +213,8 @@ class BasePointCloudBuilder(ABC):
         self.logger = get_logger("PointCloudBuilder", level=log_level)
         self._collect_data = collect_data
         self.add_true_edges = add_true_edges
+        self.pt_threshold_for_truth_edges = pt_threshold_for_truth_edges
+        self.connect_all_track_hits = connect_all_track_hits
         self.pd_detector, self._detector = ecf.load_detector(Path(detector_config))
 
     @staticmethod
@@ -267,30 +273,60 @@ class BasePointCloudBuilder(ABC):
 
         return ecf.augment_hit_features(hits, cells, detector_proc=self._detector)
 
-    @staticmethod
-    def get_truth_edge_index(pids: np.ndarray) -> np.ndarray:
+    def get_truth_edge_index(
+        self,
+        hits: pd.DataFrame,
+        pdg_id_to_exclude: np.ndarray = []
+    ) -> np.ndarray:
         """Connect all hits belonging to a given particle.
 
         WARNING: This creates a complete graph for each particle (all pairs of hits).
         For particles with many hits, this creates O(n^2) edges and can be very slow.
-        """
-        particle_indices = defaultdict(list)
-        for idx, pid in enumerate(pids):
-            if pid != -1:  # Skip particle ID -1
-                particle_indices[pid].append(idx)
 
-        # Generate edges directly
+        Args:
+            hits: DataFrame containing hits with particle_id and pt columns
+            pdg_id_to_exclude: Array of particle IDs to exclude from edges
+
+        Returns:
+            Edge index array of shape (2, num_edges) with indices referring to original df
+        """
+        # Filter hits: exclude noise (particle_id == 0), apply pt threshold, and exclude specified pdg_ids
+        exclude_mask = (
+            ~hits.particle_id.isin(pdg_id_to_exclude)
+            if len(pdg_id_to_exclude) > 0
+            else pd.Series(True, index=hits.index)
+        )
+        selections = (
+            (hits.particle_id != 0)
+            & (hits.pt > self.pt_threshold_for_truth_edges)
+            & exclude_mask
+        )
+        filtered_hits = hits[selections]
+
         edges = []
-        for indices in particle_indices.values():
-            if len(indices) < 2:
+        for pid, group in filtered_hits.groupby('particle_id'):
+            if len(group) < 2:
                 continue
-            # For large numbers of hits per particle, this is O(n^2)
-            edges.extend(itertools.combinations(indices, 2))
+
+            if self.connect_all_track_hits:
+                # Connect all hits within each track - indices refer to original df
+                indices = group.index.values  # Original df indices
+                # For large numbers of hits per particle, this is O(n^2)
+                edges.extend(itertools.combinations(indices, 2))
+            else:
+                # Connect subsequent hits when ordered in r,z - indices refer to input hits df
+                # Sort by r, then z to get ordered sequence
+                group_sorted = group.sort_values(['r', 'z'])
+                indices = group_sorted.index.values  # Original df indices
+                # Connect subsequent hits in the ordered sequence (vectorized)
+                n = len(indices)
+                if n > 1:
+                    edges.extend(zip(indices[:-1], indices[1:]))
 
         return np.array(edges).T if edges else np.zeros((2, 0), dtype=np.int64)
 
     def save_output_file(self, name: str, hits: pd.DataFrame):
-        # Check for NaN values in all critical columns before creating PyG data
+        # Check for NaN and inf values in all critical columns before creating PyG data
         # Determine layer field
         layer_field = "layer" if "layer" in hits.columns else "layer_id"
 
@@ -306,31 +342,70 @@ class BasePointCloudBuilder(ABC):
             "n_layers_hit",
         ]
 
-        # Check feature columns
+        # Check feature columns for NaN
         nan_cols = []
         for col in self.feature_names:
             if col in hits.columns and hits[col].isna().any():
                 nan_count = hits[col].isna().sum()
                 nan_cols.append(f"{col} ({nan_count} NaNs)")
 
-        # Check critical columns
+        # Check critical columns for NaN
         for col in critical_columns:
             if col in hits.columns and hits[col].isna().any():
                 nan_count = hits[col].isna().sum()
                 nan_cols.append(f"{col} ({nan_count} NaNs)")
 
-        if nan_cols:
-            self.logger.error("FATAL ERROR: Found NaN values in output data")
-            self.logger.error("Columns with NaNs: %s", ", ".join(nan_cols))
-            # Show sample rows with NaNs
+        # Check feature columns for inf
+        inf_cols = []
+        for col in self.feature_names:
+            if col in hits.columns:
+                # Check for inf values (only for numeric columns)
+                if np.issubdtype(hits[col].dtype, np.number):
+                    inf_mask = np.isinf(hits[col])
+                    if inf_mask.any():
+                        inf_count = inf_mask.sum()
+                        inf_cols.append(f"{col} ({inf_count} infs)")
+
+        # Check critical columns for inf
+        for col in critical_columns:
+            if col in hits.columns:
+                # Check for inf values (only for numeric columns)
+                if np.issubdtype(hits[col].dtype, np.number):
+                    inf_mask = np.isinf(hits[col])
+                    if inf_mask.any():
+                        inf_count = inf_mask.sum()
+                        inf_cols.append(f"{col} ({inf_count} infs)")
+
+        # Report errors if any NaN or inf values found
+        if nan_cols or inf_cols:
+            self.logger.error("FATAL ERROR: Found NaN/inf values in output data")
+            if nan_cols:
+                self.logger.error("Columns with NaNs: %s", ", ".join(nan_cols))
+            if inf_cols:
+                self.logger.error("Columns with infs: %s", ", ".join(inf_cols))
+
+            # Show sample rows with NaNs or infs
             all_check_cols = list(self.feature_names) + critical_columns
             existing_cols = [c for c in all_check_cols if c in hits.columns]
-            nan_mask = hits[existing_cols].isna().any(axis=1)
-            if nan_mask.any():
-                self.logger.error("Sample rows with NaNs:\n%s", hits[nan_mask].head(10))
+
+            # Create mask for rows with NaN or inf
+            bad_mask = hits[existing_cols].isna().any(axis=1)
+            for col in existing_cols:
+                if np.issubdtype(hits[col].dtype, np.number):
+                    bad_mask |= np.isinf(hits[col])
+
+            if bad_mask.any():
+                self.logger.error("Sample rows with NaN/inf:\n%s", hits[bad_mask].head(10))
+
+            error_parts = []
+            if nan_cols:
+                error_parts.append(f"NaNs in: {', '.join(nan_cols)}")
+            if inf_cols:
+                error_parts.append(f"infs in: {', '.join(inf_cols)}")
+
             msg = (
-                f"Cannot save data with NaN values. Found NaNs in: {', '.join(nan_cols)}. "
-                "This is a critical error - all output data must be complete."
+                f"Cannot save data with NaN/inf values. Found {'; '.join(error_parts)}. "
+                "This is a critical error - all output data must be finite and complete."
             )
             raise ValueError(msg)
 
@@ -356,7 +431,7 @@ class BasePointCloudBuilder(ABC):
                 hits[self.feature_names].to_numpy() / self.feature_scale,
                 dtype=torch.float32,
             ),
-            edge_index=self._get_edge_index(hits["particle_id"].values),
+            edge_index=self._get_edge_index(hits, [211, -211]),
             y=torch.zeros(0).float(),
             layer=torch.tensor(hits[layer_field].values).long(),
             particle_id=torch.tensor(hits["particle_id"].values).long(),
@@ -398,9 +473,14 @@ class BasePointCloudBuilder(ABC):
 
         self.logger.debug("Output statistics: %s", self.stats[event_id])
 
-    def _get_edge_index(self, particle_id: np.ndarray) -> torch.Tensor:
+    def _get_edge_index(self, hits: pd.DataFrame, pdg_id_to_exclude: np.ndarray = []) -> torch.Tensor:
         if self.add_true_edges:
-            edges = torch.tensor(self.get_truth_edge_index(particle_id)).long()
+            edges = torch.tensor(
+                self.get_truth_edge_index(
+                    hits,
+                    pdg_id_to_exclude
+                )
+            ).long()
         else:
             edges = torch.zeros((2, 0)).long()
         return edges
@@ -472,8 +552,14 @@ class TrackMLPointCloudBuilder(BasePointCloudBuilder):
         # handle noise
         truth_noise = truth[["hit_id", "particle_id"]][truth.particle_id == 0]
         truth_noise["pt"] = 0
+        truth_noise["eta_pt"] = 0  # Set eta_pt to 0 for noise particles
         particles["pt"] = np.sqrt(particles.px**2 + particles.py**2)
         particles["eta_pt"] = self.calc_eta(particles.pt, particles.pz)
+
+        # Fix NaN and inf values in eta_pt (can occur for pt=0 or pz=0)
+        if particles["eta_pt"].isna().any() or np.isinf(particles["eta_pt"]).any():
+            particles["eta_pt"] = particles["eta_pt"].replace([np.inf, -np.inf], np.nan).fillna(0)
+
         truth = truth[["hit_id", "particle_id"]].merge(
             particles[["particle_id", "pt", "eta_pt", "q", "vx", "vy"]],
             on="particle_id",
@@ -711,9 +797,116 @@ class CMSPointCloudBuilder(BasePointCloudBuilder):
         hits = self.append_n_layers_hit(hits)
 
         hits["reconstructable"] = hits["n_layers_hit"] >= 3
+        
+        # Use sectorization if n_sectors > 1
+        if self.n_sectors > 1:
+            return self._process_sectors(hits, evt_num)
+        
+        # No sectorization - single sector
         hits["sector"] = 0
         out_file_name = f"data_{evt_num}_s0.pt"
         return self.save_output_file(out_file_name, hits)
+    
+    def sector_hits(
+        self,
+        hits: pd.DataFrame,
+        sector_id: int,
+    ) -> pd.DataFrame:
+        """Break a CMS event into (optionally) extended sectors.
+        
+        Similar to TrackML sectorization, divides the detector in phi using u/v coordinates.
+        """
+        
+        # build sectors in each 2*np.pi/self.n_sectors window
+        theta = np.pi / self.n_sectors
+        slope = np.arctan(theta)
+        
+        # Rotate hits into sector coordinate system
+        hits["ur"] = hits["u"] * np.cos(2 * sector_id * theta) - hits["v"] * np.sin(
+            2 * sector_id * theta
+        )
+        hits["vr"] = hits["u"] * np.sin(2 * sector_id * theta) + hits["v"] * np.cos(
+            2 * sector_id * theta
+        )
+        
+        # Select hits within the sector wedge
+        sector = hits[
+            ((hits.vr > -slope * hits.ur) & (hits.vr < slope * hits.ur) & (hits.ur > 0))
+        ]
+        
+        # Count hits per particle for sector assignment
+        particle_id_counts = hits[["particle_id", "n_layers_hit"]]
+        
+        # Assign particles to sectors when majority of hits are in that sector
+        particle_id_sectors = collections.defaultdict(lambda: -1)
+        for pid in np.unique(sector.particle_id.to_numpy()):
+            if pid == 0 or pid == -1:  # Skip noise (CMS uses -1 for fake)
+                continue
+            hits_in_sector = len(sector[sector.particle_id == pid])
+            hits_for_pid = particle_id_counts[particle_id_counts["particle_id"] == pid]
+            if len(hits_for_pid) > 0 and (hits_in_sector / len(hits_for_pid)) >= 0.5:
+                particle_id_sectors[pid] = sector_id
+        
+        # Create extended sector with boundary margins
+        lower_bound = -self.sector_ds * slope * hits.ur - self.sector_di
+        upper_bound = self.sector_ds * slope * hits.ur + self.sector_di
+        extended_sector = hits[
+            ((hits.vr > lower_bound) & (hits.vr < upper_bound) & (hits.ur > 0))
+        ]
+        
+        # Assign sector labels to hits based on particle assignment
+        extended_sector["sector"] = extended_sector["particle_id"].map(
+            particle_id_sectors
+        )
+        
+        # Collect measurements if in measurement mode
+        if self.measurement_mode:
+            measurements = {
+                "n_hits": len(sector),
+                "n_hits_ext": len(extended_sector),
+                "n_hits_ratio": len(extended_sector) / len(sector) if len(sector) > 0 else 0,
+            }
+            self.measurements.append(measurements)
+        
+        return extended_sector
+    
+    def _process_sectors(self, hits: pd.DataFrame, evtid: int):
+        """Process all sectors for a CMS event."""
+        sector_list = []
+        n_sector_hits = 0
+        n_sector_particles = 0
+        
+        for s in range(self.n_sectors):
+            name = f"data_{evtid}_s{s}.pt"
+            
+            # Check if file exists (not in self.exists dict for CMS)
+            output_path = self.outdir / name
+            if output_path.exists() and not self.redo:
+                self.logger.debug("skipping %s", name)
+                continue
+            
+            sector = self.sector_hits(hits, s)
+            sector_list.append(sector)
+            n_sector_hits += len(sector)
+            # Count unique non-noise particles
+            unique_particles = np.unique(sector.particle_id.to_numpy())
+            n_sector_particles += len([p for p in unique_particles if p > 0])
+            self.save_output_file(name, sector)
+        
+        self.stats[evtid] = {
+            "n_sector_hits": n_sector_hits,
+            "n_sector_particles": n_sector_particles,
+        }
+        
+        if self.measurement_mode:
+            measurements = pd.DataFrame(self.measurements)
+            means = measurements.mean()
+            stds = measurements.std()
+            for var in stds.index:
+                log_msg = f"{var}: {means[var]:.4f}+/-{stds[var]:.4f}"
+                self.logger.debug(log_msg)
+        
+        return sector_list
 
     def read_event(self, evt_num):
         # the event numbering in each file starts from zero
@@ -732,9 +925,16 @@ class CMSPointCloudBuilder(BasePointCloudBuilder):
         return hits_df, []
 
     def load_new_cms_mc_file(self, evt_num):
-        # each file contains 1000 events
-        # file_number = evt_num // 500 + 1
-        file_name = "cms_mc_" + str(evt_num) + "_" + str(evt_num + 500) + ".root"
+        """Load CMS MC file based on event number.
+
+        Files are named like cms_mc_0_500.root, cms_mc_500_1000.root, etc.
+        Each file contains 500 events.
+        """
+        # Calculate file start (rounded down to nearest 500)
+        file_start = (evt_num // 500) * 500
+        file_end = file_start + 500
+        file_name = f"cms_mc_{file_start}_{file_end}.root"
+        self.logger.debug("Loading CMS MC file: %s", file_name)
         return uproot.open(self.indir / file_name)
 
     def build_hit_truth_dataframe_from_tree(self, tree, evt=0):
@@ -813,6 +1013,18 @@ class CMSPointCloudBuilder(BasePointCloudBuilder):
         ), "Number of hits changed after merging with detector"
 
         hits_df["eta_pt"] = self.calc_eta(hits_df.pt, hits_df.pz)
+
+        # Fix NaN and inf values in eta_pt - replace with 0
+        if hits_df["eta_pt"].isna().any() or np.isinf(hits_df["eta_pt"]).any():
+            n_nan_eta = hits_df["eta_pt"].isna().sum()
+            n_inf_eta = np.isinf(hits_df["eta_pt"]).sum()
+            # Replace both NaN and inf with 0
+            hits_df["eta_pt"] = hits_df["eta_pt"].replace([np.inf, -np.inf], np.nan).fillna(0)
+            self.logger.info(
+                "Replaced %d NaN and %d inf values in eta_pt with 0",
+                n_nan_eta,
+                n_inf_eta,
+            )
 
         # Check for NaN values in important columns and raise error for debugging
         important_cols = ["leta", "lphi", "lx", "ly", "lz", "geta", "gphi"]
@@ -1230,22 +1442,6 @@ class CMSPointCloudBuilder(BasePointCloudBuilder):
             axis=1,
         )
 
-    @staticmethod
-    def assign_background_track_ids(hits):
-        signal = hits[hits["particle_id"] > 0]
-        background = hits[hits["particle_id"] == -1]
-        background_by_pt = (
-            background[["particle_id", "pt"]].value_counts().reset_index()
-        )
-        background_by_pt["particle_id"] = list(
-            range(-1, -len(background_by_pt) - 1, -1)
-        )
-        background_w_pid = background.drop("particle_id", axis=1).merge(
-            background_by_pt, on="pt"
-        )
-
-        return pd.concat([signal, background_w_pid.drop("count", axis=1)], axis=0)
-
 
 class MDPointCloudBuilder(BasePointCloudBuilder):
     def __init__(self, **kwargs):
@@ -1312,6 +1508,21 @@ class MDPointCloudBuilder(BasePointCloudBuilder):
         start = time.time()
         md_data = {col: np.array(event_data[col][0]) for col in MD_COLS}
         md = pd.DataFrame(md_data)
+
+        # Fix NaN and inf values in MD_pt - replace with 0
+        if 'MD_pt' in md.columns:
+            n_nan_pt = md['MD_pt'].isna().sum()
+            n_inf_pt = np.isinf(md['MD_pt']).sum()
+
+            if n_nan_pt > 0 or n_inf_pt > 0:
+                # Replace both NaN and inf with 0
+                md['MD_pt'] = md['MD_pt'].replace([np.inf, -np.inf], np.nan).fillna(0)
+                self.logger.info(
+                    "[Event %d] Replaced %d NaN and %d inf values in MD_pt with 0",
+                    event_id,
+                    n_nan_pt,
+                    n_inf_pt,
+                )
 
         # Filter out invalid MDs where MD0 and MD1 are the same
         # This happens when the same hit is used twice, causing NaNs downstream

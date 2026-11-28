@@ -1,0 +1,22 @@
+# Example of what to add to your config file
+
+model:
+  class_path: gnn_tracking.training.ml.MLModule
+  init_args:
+    loss_fct:
+      class_path: gnn_tracking.metrics.losses.GraphConstructionHingeEmbeddingLoss
+      init_args:
+        # Your existing parameters (KEEP THESE AS IS)
+        lw_repulsive: 1.0
+        r_emb: 1.0
+        max_num_neighbors: 256
+        pt_thld: 0.9
+        max_eta: 4.0
+        p_attr: 1.0
+        p_rep: 1.0
+        max_rep_edges_train: 100000
+        
+        # ADD THESE TWO LINES:
+        r_emb_decay: 0.97    # ← FIX: Reduce radius by 3% per epoch
+        r_emb_min: 0.5       # ← FIX: Minimum radius value
+

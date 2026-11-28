@@ -7,6 +7,7 @@ approach to graph construction.
 
 from typing import Any
 
+import torch
 from torch import Tensor
 from torch import Tensor as T
 from torch_geometric.data import Data
@@ -65,15 +66,75 @@ class MLModule(TrackingModule):
 
     @tolerate_some_oom_errors
     def training_step(self, batch: Data, batch_idx: int) -> Tensor | None:
+        # FULL PROFILING: Time each component to find the real slowdown
+        import time
+        
+        if batch_idx % 10 == 0:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            t_total_start = time.perf_counter()
+        
+        # Time preprocessing
+        if batch_idx % 10 == 0:
+            t0 = time.perf_counter()
         batch = self.data_preproc(batch)
+        if batch_idx % 10 == 0:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            t_preproc = (time.perf_counter() - t0) * 1000
+        
+        # Time forward pass
+        if batch_idx % 10 == 0:
+            t0 = time.perf_counter()
         out = self(batch, _preprocessed=True)
+        if batch_idx % 10 == 0:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            t_forward = (time.perf_counter() - t0) * 1000
+        
+        # Time loss computation (includes _get_edges which we already profile)
+        if batch_idx % 10 == 0:
+            t0 = time.perf_counter()
         loss, loss_dct = self.get_losses(out, batch)
+        if batch_idx % 10 == 0:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            t_loss_total = (time.perf_counter() - t0) * 1000
+        
+        # Time logging
+        if batch_idx % 10 == 0:
+            t0 = time.perf_counter()
+        
         self.log_dict(
             add_key_suffix(loss_dct, "_train"),
-            prog_bar=True,
-            on_step=True,
+            prog_bar=False,
+            on_step=False,
+            on_epoch=True,
             batch_size=self.trainer.train_dataloader.batch_size,
         )
+        
+        if batch_idx % 10 == 0:
+            self.log("total_train_current", float(loss_dct.get("total", 0.0)), 
+                     prog_bar=True, logger=False)
+            
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            t_logging = (time.perf_counter() - t0) * 1000
+            
+            t_total = (time.perf_counter() - t_total_start) * 1000
+            
+            # Print comprehensive breakdown (commented out to reduce output)
+            # print(f"\n[FULL TRAINING STEP BREAKDOWN] Step {batch_idx}:")
+            # print(f"  Preprocessing: {t_preproc:6.1f}ms ({t_preproc/t_total*100:5.1f}%)")
+            # print(f"  Forward pass:  {t_forward:6.1f}ms ({t_forward/t_total*100:5.1f}%)")
+            # print(f"  Loss compute:  {t_loss_total:6.1f}ms ({t_loss_total/t_total*100:5.1f}%)")
+            # print(f"  Logging:       {t_logging:6.1f}ms ({t_logging/t_total*100:5.1f}%)")
+            # print(f"  TOTAL:         {t_total:6.1f}ms")
+            # print(f"  (Note: _get_edges breakdown shown separately above)")
+        
+        # Explicitly delete intermediate tensors
+        del out, loss_dct
+        
         return loss
 
     def validation_step(self, batch: Data, batch_idx: int):

@@ -37,7 +37,8 @@ DEFAULT_FEATURES = (
 DEFAULT_FEATURES_MD = (
     "MD_0_r",
     "MD_1_r",
-    "MD_0_xMD_1_x",
+    "MD_0_x",
+    "MD_1_x",
     "MD_0_y",
     "MD_1_y",
     "MD_0_z",
@@ -63,6 +64,7 @@ class TrackingDataset(Dataset):
         ),
         feature_subset_names: list[str] | None = None,
         pt_cut: float | None = None,
+        cut_to_pixel_cms: bool = False,
     ):
         """Dataset for tracking applications
 
@@ -94,6 +96,7 @@ class TrackingDataset(Dataset):
         else:
             self.feature_subset = None
         self.pt_cut = pt_cut
+        self.cut_to_pixel_cms = cut_to_pixel_cms
 
     def _get_paths(
         self,
@@ -157,7 +160,11 @@ class TrackingDataset(Dataset):
                     raise ValueError(msg)
                 data.x = data.x[:, self.feature_subset]
             if self.pt_cut is not None:
+                print("Making pt cut")
                 data = self._make_pt_cut(data)
+            if self.cut_to_pixel_cms:
+                print("Cutting to pixel CMS")
+                data = self._cut_to_pixel_cms(data)
             return data
 
         if self.point_cloud_builder.n_sectors == 1:
@@ -196,7 +203,6 @@ class TrackingDataset(Dataset):
                 n_layers_hit=data.n_layers_hit[mask],
             )
             # Only apply pixel CMS cut if we're doing a pt cut
-            return self._cut_to_pixel_cms(data)
 
         # Don't apply pixel CMS cut if no pt cut was applied
         return data
@@ -237,6 +243,7 @@ class TrackingDataModule(LightningDataModule):
         builder_params: dict | None = None,
         feature_subset_names: list[str] | None = None,
         pt_cut: float | None = None,
+        cut_to_pixel_cms: bool = False,
     ):
         """This subclass of `LightningDataModule` configures all data for the
         ML pipeline.
@@ -275,7 +282,7 @@ class TrackingDataModule(LightningDataModule):
         self.builder_params = builder_params
         self.feature_subset_names = feature_subset_names
         self.pt_cut = pt_cut
-
+        self.cut_to_pixel_cms = cut_to_pixel_cms
     @property
     def datasets(self) -> dict[str, TrackingDataset]:
         if not self._datasets:
@@ -351,12 +358,22 @@ class TrackingDataModule(LightningDataModule):
                 replacement=n_samples > len(dataset),
                 num_samples=n_samples,
             )
+
+        # Optimize DataLoader for efficient CPU usage
+        num_workers = min(self._cpus, 8) if self._cpus > 0 else 0  # Cap at 8 for efficiency
+        
+        # Use persistent workers for better CPU utilization (they prefetch while GPU trains)
+        # Only disable if you have memory issues
+        use_persistent = (num_workers > 0)
+
         return DataLoader(
             dataset,
             batch_size=self._configs[key].get("batch_size", 1),
-            num_workers=max(1, min(n_samples, self._cpus)),
+            num_workers=num_workers,
             sampler=sampler,
-            pin_memory=True,
+            pin_memory=torch.cuda.is_available(),  # Pin memory for faster GPU transfer
+            persistent_workers=use_persistent,  # Keep workers alive for prefetching
+            prefetch_factor=2 if num_workers > 0 else None,  # Prefetch 2 batches per worker
         )
 
     def train_dataloader(self):

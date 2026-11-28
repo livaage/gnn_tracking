@@ -49,7 +49,8 @@ class ImprovedLogLM(LightningModule):
         for k, v in dct.items():
             if f"{k}_std" in dct or k.endswith("_std"):
                 continue
-            self._uncertainties[k](torch.Tensor([v]))
+            # Keep on CPU to avoid CUDA fragmentation
+            self._uncertainties[k](torch.tensor([float(v)], device='cpu'))
 
     def _log_errors(self) -> None:
         """Log the uncertainties calculated in `log_dict_with_errors`.

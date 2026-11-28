@@ -162,13 +162,24 @@ class StandardError(Metric):
         reduce functions.
         """
         super().__init__()
-        self.add_state("values", default=torch.tensor([]), dist_reduce_fx="cat")
+        # Use a list instead of tensor concatenation to avoid O(n²) memory operations
+        self.add_state("values", default=[], dist_reduce_fx="cat")
 
     def update(self, x: Tensor):
-        self.values = torch.cat((self.values, x))
+        # Store as Python float to avoid tensor accumulation
+        # This is much more efficient than torch.cat for incremental updates
+        if isinstance(x, Tensor):
+            x = x.cpu() if x.is_cuda else x
+            self.values.append(float(x.item()))
+        else:
+            self.values.append(float(x))
 
     def compute(self):
-        return torch.std(self.values) / math.sqrt(len(self.values))
+        if not self.values:
+            return torch.tensor(0.0)
+        # Convert to tensor only when computing
+        values_tensor = torch.tensor(self.values, device='cpu')
+        return torch.std(values_tensor) / math.sqrt(len(values_tensor))
 
 
 class SimpleTqdmProgressBar(pytorch_lightning.callbacks.ProgressBar):

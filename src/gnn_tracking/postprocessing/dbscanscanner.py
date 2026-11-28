@@ -127,13 +127,15 @@ class DBSCANHyperParamScanner(ClusterScanner):
     def _reset_trials(self) -> None:
         self._trials = self._get_best_trials()
         size_random = self.hparams.n_trials - len(self._trials)
-        eps = self._rng.uniform(*self.hparams.eps_range, size=size_random)
-        min_samples = self._rng.integers(
-            self.hparams.min_samples_range[0],
-            self.hparams.min_samples_range[1] + 1,
-            size=size_random,
-        )
-        self._trials = [{"eps": e, "min_samples": n} for e, n in zip(eps, min_samples)]
+        if size_random > 0:
+            eps = self._rng.uniform(*self.hparams.eps_range, size=size_random)
+            min_samples = self._rng.integers(
+                self.hparams.min_samples_range[0],
+                self.hparams.min_samples_range[1] + 1,
+                size=size_random,
+            )
+            # Extend (don't overwrite) with random trials
+            self._trials.extend([{"eps": e, "min_samples": n} for e, n in zip(eps, min_samples)])
 
     def reset(self):
         """Reset the results. Will be automatically called every time we run on
@@ -158,6 +160,15 @@ class DBSCANHyperParamScanner(ClusterScanner):
             raise NotImplementedError(msg)
         if i_batch == 0:
             self.reset()
+
+        if not self._trials:
+            raise ValueError(
+                "No trials to run. This can happen if n_trials=0 or if keep_best is "
+                "greater than n_trials. Please check your DBSCANHyperParamScanner "
+                f"configuration: n_trials={self.hparams.n_trials}, "
+                f"keep_best={self.hparams.keep_best}"
+            )
+
         scanner = DBSCANFastRescan(
             out["H"].detach().cpu().numpy(),
             max_eps=max(v["eps"] for v in self._trials),

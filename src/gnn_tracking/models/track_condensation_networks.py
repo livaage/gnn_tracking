@@ -287,7 +287,7 @@ class ModularGraphTCN(nn.Module, HyperparametersMixin):
         x = torch.cat(_xs, dim=1)
         edge_attrs = torch.cat(_edge_attrs, dim=1)
         if self.hparams.use_acat_node_encoder:
-            h_hc = self.relu(self.hc_node_encoder(x, layer=data.layer))
+            h_hc = self.relu(self.hc_node_encoder(x))
         else:
             h_hc = self.relu(self.hc_node_encoder(x))
         edge_attr_hc = self.relu(self.hc_edge_encoder(edge_attrs))
@@ -305,8 +305,11 @@ class ModularGraphTCN(nn.Module, HyperparametersMixin):
             nec: int = self.hparams.n_embedding_coords
             assert nec > 0
             assert nec <= h.shape[1]
-            _pad = (0, h.shape[1] - nec)
-            residual = nn.functional.pad(data.x[:, :nec], _pad)
+            # Take only the available features from data.x (up to nec)
+            residual_base = data.x[:, :min(nec, data.x.shape[1])]
+            # Pad to match h's feature dimension
+            _pad = (0, h.shape[1] - residual_base.shape[1])
+            residual = nn.functional.pad(residual_base, _pad)
             h = math.sqrt(alpha_residue) * residual + math.sqrt(1 - alpha_residue) * h
         h *= self._latent_normalization
         # track_params, _ = self.p_track_param(

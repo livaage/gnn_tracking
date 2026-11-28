@@ -1,0 +1,40 @@
+name: gnn_faiss
+channels:
+  # Order matters - pytorch and nvidia first for CUDA packages
+  - pytorch
+  - nvidia
+  - pyg
+  - ostrokach-forge
+  - conda-forge
+  - scikit-learn
+dependencies:
+  - python = 3.11
+  - numpy < 2.0
+  - pandas < 2.2
+  - pytorch >= 2
+  - pytorch-cuda = 12.4  # Match CUDA 12 for faiss-gpu-cu12
+  - pyg >= 2.3.0
+  - pytorch-cluster
+  - optuna
+  - wandb
+  - scikit-learn
+  - scipy
+  - matplotlib
+  - mplhep
+  - pyyaml
+  - tabulate
+  - networkx
+  - rich
+  - torchmetrics
+  - numba
+  - pip
+  - jupyter
+  - pip:
+    - faiss-gpu  # Will install faiss-gpu-cu12 automatically
+    - mdmm
+    - coolname
+    - trackml@git+https://github.com/LAL/trackml-library.git
+    - gitpython
+    - awkward
+    - uproot
+

@@ -64,6 +64,9 @@ class PrintValidationMetrics(Callback):
     """
 
     def on_validation_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
+        # Only print on rank 0 in distributed training
+        if trainer.global_rank != 0:
+            return
         if trainer.sanity_checking:
             return
         metrics = trainer.callback_metrics
@@ -126,6 +129,10 @@ class ExpandWandbConfig(Callback):
             return yaml.load(f, Loader=yaml.SafeLoader)
 
     def on_train_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
+        # Only run on rank 0 in distributed training
+        if trainer.global_rank != 0:
+            return
+        
         self._find_loggers(trainer)
         if self._wandb_logger is None:
             return

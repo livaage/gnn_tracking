@@ -5,6 +5,7 @@
 
 from typing import Callable
 
+import numpy as np
 import torch
 import torch.nn
 from pytorch_lightning.core.mixins.hparams_mixin import HyperparametersMixin
@@ -13,6 +14,29 @@ from torch import nn
 from torch.jit import script as jit
 from torch_cluster import knn_graph
 from torch_geometric.data import Data
+
+try:
+    import faiss
+    import faiss.gpu_wrappers as gw
+    # Enable native PyTorch tensor support in Faiss (including CUDA tensors)
+    # This patches the Faiss Python bindings so that Index.add/search, etc.,
+    # accept torch.Tensor directly without going through numpy / .cpu().
+    try:  # pragma: no cover - best-effort optional import
+        import faiss.contrib.torch_utils  # noqa: F401
+    except Exception:
+        # If this fails, Faiss will fall back to its default behavior.
+        # The GPU radius-graph helper below expects this to work for CUDA tensors,
+        # so in practice this should be available with faiss-gpu-cu12.
+        pass
+
+    # Patch missing constants in FAISS GPU wrappers (bug in FAISS 1.8.0)
+    if not hasattr(gw, "DistanceDataType_F32"):
+        gw.DistanceDataType_F32 = 0  # Float32 distance data type
+    if not hasattr(gw, "IndicesDataType_I64"):
+        gw.IndicesDataType_I64 = 1  # Int64 indices data type
+    FAISS_AVAILABLE = True
+except ImportError:
+    FAISS_AVAILABLE = False
 
 from gnn_tracking.models.mlp import MLP, HeterogeneousResFCNN, ResFCNN, ResMLP
 from gnn_tracking.models.resin import ResIN
@@ -250,6 +274,93 @@ class GraphConstructionResIN(nn.Module, HyperparametersMixin):
         return {"H": h}
 
 
+def radius_graph_faiss_gpu(
+    x: T,
+    r: float,
+    batch: T | None = None,
+    loop: bool = False,
+    max_num_neighbors: int = 32,
+    flow: str = "source_to_target",
+) -> T:
+    """
+    FAISS-GPU kNN-based radius_graph replacement:
+    - x: [N, D] torch.cuda.FloatTensor
+    - batch: [N] torch.LongTensor or None
+    - all compute on GPU via faiss.GpuIndexFlatL2
+
+    NOTE:
+    - Originally we used r as a hard radius cut and filtered neighbors by
+      distance <= r after a kNN search.
+    - For performance, this implementation now does **pure kNN** on FAISS:
+      each node connects to up to `max_num_neighbors` nearest neighbors,
+      and `r` is currently **not** used to drop edges.
+    """
+    if x.device.type != "cuda":
+        raise RuntimeError(f"radius_graph_faiss_gpu expects CUDA tensor, got {x.device}")
+
+    x = x.detach().contiguous().float()        # [N, D]
+    N, D = x.shape
+
+    # One GPU resource object per call
+    res = faiss.StandardGpuResources()
+
+    def _one_batch(idx: T) -> T:
+        # idx: 1D CUDA LongTensor of indices into x
+        n = idx.numel()
+        if n == 0:
+            return x.new_empty(2, 0, dtype=torch.long)
+
+        xb = x.index_select(0, idx)            # [n, D], still on GPU
+
+        # Build FAISS GPU index for this batch
+        index = faiss.GpuIndexFlatL2(res, D)
+        index.add(xb)                          # xb is torch.cuda.FloatTensor
+
+        # Choose k (respect loop/self-edge logic)
+        k = min(max_num_neighbors, n - (0 if loop else 1))
+        if k <= 0:
+            return x.new_empty(2, 0, dtype=torch.long)
+
+        # Search (FAISS-GPU returns torch.cuda tensors when given torch.cuda inputs)
+        D2, I = index.search(xb, k + (0 if loop else 1))   # [n, k_search] each
+
+        # Build local edges
+        if loop:
+            # keep all k neighbors (including self if FAISS returns it)
+            rows = torch.arange(n, device=x.device).repeat_interleave(k)
+            cols = I[:, :k].reshape(-1)
+        else:
+            # skip self in col 0, take next k
+            rows = torch.arange(n, device=x.device).repeat_interleave(k)
+            cols = I[:, 1 : k + 1].reshape(-1)
+
+        # Pure kNN: keep all k neighbors (no radius filter).
+        # Map local indices back to global indices
+        src = idx[rows]
+        dst = idx[cols]
+        return torch.stack([src, dst], dim=0)  # [2, E_local]
+
+    if batch is None:
+        idx_all = torch.arange(N, device=x.device, dtype=torch.long)
+        edge_index = _one_batch(idx_all)
+    else:
+        edge_list = []
+        # unique per-graph ids on GPU
+        for bval in batch.unique():
+            mask = batch == bval
+            idx = mask.nonzero(as_tuple=False).flatten()
+            edge_list.append(_one_batch(idx))
+        if not edge_list:
+            edge_index = x.new_empty(2, 0, dtype=torch.long)
+        else:
+            edge_index = torch.cat(edge_list, dim=1)
+
+    if flow == "target_to_source":
+        edge_index = edge_index.flip(0)
+
+    return edge_index
+
+
 def knn_with_max_radius(x: T, k: int, max_radius: float | None = None) -> T:
     """A version of kNN that excludes edges with a distance larger than a given radius.
 
@@ -276,7 +387,7 @@ class MLGraphConstruction(nn.Module, HyperparametersMixin):
         *,
         ec: torch.nn.Module | None = None,
         max_radius: float = 1,
-        max_num_neighbors: int = 256,
+        max_num_neighbors: int = 64,
         use_embedding_features=False,
         ratio_of_false=None,
         build_edge_features=True,
@@ -284,6 +395,7 @@ class MLGraphConstruction(nn.Module, HyperparametersMixin):
         ml_freeze: bool = True,
         ec_freeze: bool = True,
         embedding_slice: tuple[int | None, int | None] = (None, None),
+        debug_timing: bool = False,
     ):
         """Builds graph from embedding space. If you want to start from a checkpoint,
         use `MLGraphConstruction.from_chkpt`.
@@ -295,7 +407,7 @@ class MLGraphConstruction(nn.Module, HyperparametersMixin):
                 ``embedding_slice``.
             ec: Directly apply edge filter
             max_radius: Maximum radius for kNN
-            max_num_neighbors: Number of neighbors for kNN
+            max_num_neighbors: Number of neighbors for kNN (reduced from 256 to 64 for better performance)
             use_embedding_features: Add embedding space features to node features
                 (only if ``ml`` is not None)
             ratio_of_false: Subsample false edges (using truth information)
@@ -377,25 +489,66 @@ class MLGraphConstruction(nn.Module, HyperparametersMixin):
         return node_dim, edge_dim
 
     def forward(self, data: Data) -> Data:
+        if self.hparams.debug_timing:
+            import time
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            total_start = time.perf_counter()
+        
         if not hasattr(data, "true_edge_index"):
             # For the point cloud data, we unfortunately saved the true edges
             # simply as edge_index. We need to make sure that we keep the
             # true edge information around and don't overwrite it.
             data.true_edge_index = data.edge_index
+        
+        # Time ML model
+        if self.hparams.debug_timing and self._ml is not None:
+            t_ml_start = time.perf_counter()
+        
         if self._ml is not None:
             mo = self._ml(data)
             embedding_features = mo["H"]
+            # Normalize embeddings to improve knn_graph performance
+            embedding_features = torch.nn.functional.normalize(embedding_features, dim=-1)
         else:
             s = self.hparams.embedding_slice
             embedding_features = data.x[:, s[0] : s[1]]
+        
+        if self.hparams.debug_timing and self._ml is not None:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            t_ml = (time.perf_counter() - t_ml_start) * 1000
+        
+        # Time knn_graph
+        if self.hparams.debug_timing:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            t_knn_start = time.perf_counter()
+        
         edge_index = knn_with_max_radius(
             embedding_features,
             max_radius=self.hparams.max_radius,
             k=self.hparams.max_num_neighbors,
         )
+        
+        if self.hparams.debug_timing:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            t_knn = (time.perf_counter() - t_knn_start) * 1000
+        
+        # Time label generation
+        if self.hparams.debug_timing:
+            t_label_start = time.perf_counter()
+        
         y: T = (  # type: ignore
             data.particle_id[edge_index[0]] == data.particle_id[edge_index[1]]
         ) & (data.particle_id[edge_index[0]] > 0)
+        
+        if self.hparams.debug_timing:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            t_label = (time.perf_counter() - t_label_start) * 1000
+        
         if not self._ml or not self.hparams.use_embedding_features:
             x = data.x
         else:
@@ -413,6 +566,11 @@ class MLGraphConstruction(nn.Module, HyperparametersMixin):
                     torch.ones(true_edges.shape[1], device=y.device),
                 )
             )
+        
+        # Time edge feature building
+        if self.hparams.debug_timing:
+            t_edge_feat_start = time.perf_counter()
+        
         edge_features = None
         if self.hparams.build_edge_features:
             edge_features = torch.cat(
@@ -422,12 +580,49 @@ class MLGraphConstruction(nn.Module, HyperparametersMixin):
                 ),
                 dim=1,
             )
+        
+        if self.hparams.debug_timing:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            t_edge_feat = (time.perf_counter() - t_edge_feat_start) * 1000
         if self._ef is not None:
+            if self.hparams.debug_timing:
+                t_ef_start = time.perf_counter()
+            
             w = self._ef(edge_features)["W"]
             mask = w > self.hparams.ef_threshold
             edge_index = edge_index[:, mask]
             y = y[mask]
             edge_features = edge_features[mask]
+            
+            if self.hparams.debug_timing:
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                t_ef = (time.perf_counter() - t_ef_start) * 1000
+        else:
+            t_ef = 0
+        
+        # Print debug breakdown
+        if self.hparams.debug_timing:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            total_time = (time.perf_counter() - total_start) * 1000
+            
+            if not hasattr(self, '_mlgc_counter'):
+                self._mlgc_counter = 0
+            self._mlgc_counter += 1
+            
+            if self._mlgc_counter % 10 == 0:
+                print(f"\n[MLGraphConstruction BREAKDOWN] Call {self._mlgc_counter}:")
+                if self._ml is not None:
+                    print(f"  ML model:        {t_ml:8.1f}ms ({t_ml/total_time*100:5.1f}%)")
+                print(f"  knn_graph:       {t_knn:8.1f}ms ({t_knn/total_time*100:5.1f}%)")
+                print(f"  Label gen:       {t_label:8.1f}ms ({t_label/total_time*100:5.1f}%)")
+                print(f"  Edge features:   {t_edge_feat:8.1f}ms ({t_edge_feat/total_time*100:5.1f}%)")
+                if self._ef is not None:
+                    print(f"  Edge filter:     {t_ef:8.1f}ms ({t_ef/total_time*100:5.1f}%)")
+                print(f"  TOTAL:           {total_time:8.1f}ms ({total_time/1000:.2f}s)")
+                print(f"  Edges created: {edge_index.shape[1]:,}")
 
         return Data(
             x=x,

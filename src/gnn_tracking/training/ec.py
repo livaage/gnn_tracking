@@ -40,16 +40,31 @@ class ECModule(TrackingModule):
 
     @tolerate_some_oom_errors
     def training_step(self, batch: Data, batch_idx: int) -> Tensor | None:
+        # CRITICAL: Clear cache EVERY step to prevent fragmentation slowdown
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        
+        # Force garbage collection periodically
+        if batch_idx % 50 == 0:
+            import gc
+            gc.collect()
+
         batch = self.data_preproc(batch)
         out = self(batch, _preprocessed=True)
         loss = self.get_losses(out, batch)
+        
         self.log(
             "total_train",
-            loss.float(),
+            float(loss) if isinstance(loss, Tensor) else loss,
             prog_bar=True,
             on_step=True,
             batch_size=self.trainer.train_dataloader.batch_size,
         )
+
+        # Explicitly delete intermediate tensors to help with memory management
+        del out
+
         return loss
 
     def validation_step(self, batch: Data, batch_idx: int):

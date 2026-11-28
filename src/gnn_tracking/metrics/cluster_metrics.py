@@ -5,7 +5,7 @@ algorithm for tracking.
 import functools
 import itertools
 from collections import Counter
-from typing import Callable, Iterable, Protocol, TypedDict
+from typing import Any, Callable, Iterable, Protocol, TypedDict
 
 import numpy as np
 import pandas as pd
@@ -189,14 +189,14 @@ def count_tracking_metrics(
 
 def tracking_metrics(
     *,
-    truth: np.ndarray,
-    predicted: np.ndarray,
-    pts: np.ndarray,
-    reconstructable: np.ndarray,
-    eta: np.ndarray,
+    truth,
+    predicted,
+    pts,
+    reconstructable,
+    eta,
     pt_thlds: Iterable[float],
-    predicted_count_thld=3,
-    max_eta=4,
+    predicted_count_thld: int = 3,
+    max_eta: float = 4,
 ) -> dict[float, TrackingMetrics]:
     """Calculate 'custom' metrics for matching tracks and hits.
 
@@ -218,9 +218,25 @@ def tracking_metrics(
     Returns:
         See `TrackingMetrics`
     """
-    for ar in (truth, predicted, pts, reconstructable, eta):
-        # Tensors behave differently when counting, so this is absolutely vital!
-        assert isinstance(ar, np.ndarray)
+    # Normalize inputs to numpy arrays; accept either numpy or torch tensors.
+    def _to_numpy(a: Any) -> np.ndarray:
+        if isinstance(a, np.ndarray):
+            return a
+        try:
+            import torch
+        except Exception:  # pragma: no cover - torch not available
+            raise TypeError("Inputs must be numpy arrays if torch is not available")
+        if isinstance(a, torch.Tensor):
+            return a.detach().cpu().numpy()
+        # Fallback for array-like inputs
+        return np.asarray(a)
+
+    truth = _to_numpy(truth)
+    predicted = _to_numpy(predicted)
+    pts = _to_numpy(pts)
+    reconstructable = _to_numpy(reconstructable)
+    eta = _to_numpy(eta)
+
     assert predicted.shape == truth.shape == pts.shape, (
         predicted.shape,
         truth.shape,
